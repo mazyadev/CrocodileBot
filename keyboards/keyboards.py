@@ -1,39 +1,31 @@
 from aiogram.utils.keyboard import InlineKeyboardBuilder
-from services.categories import categories_dict
 
-def start_keyboard():
-  builder = InlineKeyboardBuilder()
-  builder.button(text="Легкая сложность", callback_data="easy")
-  builder.button(text="Средняя сложность", callback_data="medium")
-  builder.button(text="Тяжелая сложность", callback_data="hard")
-  builder.adjust(1)  # Выстроит все кнопки в 1 столбец
-  return builder.as_markup()
+from services.categories import NAMES
+
+LEVELS = {"easy": "Лёгкая", "medium": "Средняя", "hard": "Сложная"}
 
 
-def main_keyboard():
-  builder = InlineKeyboardBuilder()
-  builder.button(text="Начать игру", callback_data="start_game")
-  builder.adjust(1)
-  return builder.as_markup()
-
-def word_keyboard():
-   builder = InlineKeyboardBuilder()
-   builder.button(text='Получить слово', callback_data="get_word")
-   builder.adjust(1)
-   return builder.as_markup()
-
-def categories_keyboards(selected_categories):
+def button(text, data):
     builder = InlineKeyboardBuilder()
-    for i in categories_dict:
-        add_string = ""
-        if str(i) in selected_categories:
-          add_string += "✓"
-        builder.button(text=add_string+categories_dict[i], callback_data=f"category:{i}")
-
-    builder.button(text="Подтвердить", callback_data="confirm")
-
-    builder.adjust(3,3,3,2,1)
+    builder.button(text=text, callback_data=data)
     return builder.as_markup()
 
 
-    
+def start_keyboard():
+    builder = InlineKeyboardBuilder()
+    for key, name in LEVELS.items():
+        builder.button(text=name, callback_data=key)
+    return builder.adjust(1).as_markup()
+
+
+def word_keyboard(game_id):
+    return button("Получить слово", f"get_word:{game_id}")
+
+
+def categories_keyboards(selected):
+    builder = InlineKeyboardBuilder()
+    for key, name in NAMES.items():
+        builder.button(text=("✓ " if key in selected else "") + name,
+                       callback_data=f"category:{key}")
+    builder.button(text="Подтвердить", callback_data="confirm")
+    return builder.adjust(2, 2, 2, 2, 2, 1).as_markup()

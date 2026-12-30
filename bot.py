@@ -1,169 +1,131 @@
 import asyncio
 import logging
-from aiogram.fsm.state import State, StatesGroup
-from aiogram.fsm.context import FSMContext
-from aiogram.filters import Command, CommandObject
-from services.categories import get_categories
-from services.random_word import get_random_word
-from aiogram.fsm.storage.memory import MemoryStorage
-from keyboards.keyboards import main_keyboard, start_keyboard, categories_keyboards, word_keyboard
-from services.create_game import get_telegram_id, set_telegram_id, get_word_gameid, get_game_id, change_status_gameid, get_status_gameid
-from services.init_db import generate_categories, generate_words
-from services.init_words import init_words
-
+import sqlite3
+from asyncio import to_thread
 from os import getenv
 
+from aiogram import Bot, Dispatcher, F
+from aiogram.exceptions import TelegramAPIError
+from aiogram.filters import Command, CommandObject
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.storage.memory import SimpleEventIsolation
+from aiogram.types import CallbackQuery, ErrorEvent, Message
 
-from aiogram import Bot, Dispatcher, F, Router
-from aiogram.filters import CommandStart
-from aiogram.types import Message, CallbackQuery
+from keyboards.keyboards import LEVELS, button, categories_keyboards, start_keyboard, word_keyboard
+from services.categories import NAMES
+from services.create_game import active_game, cancel_game, claim_word, create_game, guess
+from services.init_db import init_db
 
-storage = MemoryStorage()
-dp = Dispatcher()
-router = Router()
-
-dp.include_router(router)
-
-current_categories_id = []
-
-class Form(StatesGroup):
-    waiting_for_difficult = State()
-    waiting_for_categories = State()
-    playing_game = State()
-
-CATEGORIES_NAME = {
-    "easy" : "Легкая сложность",
-    "medium" : "Средняя сложность",
-    "hard" : "Сложная сложность"
-}
+dp = Dispatcher(events_isolation=SimpleEventIsolation())
+STALE = "Меню устарело или открыто другим игроком. Используйте /newgame."
 
 
-@dp.message(CommandStart())
-async def start(message: Message, state:FSMContext) -> None:
-    await message.answer("Привет! Добро пожаловать в Крокодила!",reply_markup=main_keyboard())
-    await state.set_state(Form.waiting_for_difficult)
+@dp.message(Command("start", "newgame", "word", "cancel"))
+async def commands(message: Message, command: CommandObject, state: FSMContext):
+    if message.sender_chat or not message.from_user or message.from_user.is_bot:
+        return await message.answer("Отправьте команду от своего имени.")
+    chat = message.chat.id
+    user = message.from_user.id
+    if command.command == "word":
+        if not command.args or not command.args.strip():
+            return await message.answer("Напиши слово! Например, /word кот")
+        return await message.answer(await to_thread(guess, chat, user, command.args))
 
-@dp.message(Command("word"))
-async def check(message: Message, command: CommandObject):
-    if command.args is None:
-        print("STOP 1: нет аргументов")
-        return await message.answer("Напиши слово!")
+    game = await to_thread(active_game, chat)
+    if command.command == "cancel":
+        if not game:
+            return await message.answer("Нет активной игры.")
+        admin = message.chat.type == "private"
+        if game[1] != user and not admin:
+            admins = await message.bot.get_chat_administrators(chat)
+            admin = any(member.user.id == user for member in admins)
+            if not admin:
+                return await message.answer("Остановить игру может ведущий или администратор.")
+        stopped = await to_thread(cancel_game, chat, game[0], user, admin)
+        return await message.answer("Игра остановлена." if stopped else "Раунд уже сменился.")
 
-    id_game = get_game_id(message.chat.id)
-    if id_game is None:
-        print("STOP 2: игра не найдена")
-        return
-
-    word = get_word_gameid(id_game)
-    telegram_id_creator = get_telegram_id(message.from_user.id, id_game)
-
-    if telegram_id_creator == message.from_user.id or telegram_id_creator is None:
-        print("STOP 3: проблема с ID показывающего")
-        return
-
-    if get_status_gameid(id_game) != "playing":
-        print("STOP 4: игра не playing")
-        return
-    
-    if command.args.lower() == word.lower():
-        await message.answer("Всё правильно!")
-        change_status_gameid(id_game, "ended")
-
-    else:
-        await message.answer("Нет, попробуй другое слово!")
-
-@dp.message(Command("newgame"))
-async def new_game(message : Message):
-    id_game = get_game_id(message.chat.id)
-
-    result = False
-
-    if id_game is None:
-        result = True
-
-    if (get_status_gameid(id_game) in ["ended", "cancelled"]) and not result:
-        result = True
-
-    if result:
-        await message.answer("Привет! Добро пожаловать в Крокодила!",reply_markup=start_keyboard())
-    else:
-        await message.answer("У вас есть активные игры! Закончите прошлую")
-
-@router.callback_query(F.data == "start_game")
-async def start_game(callback : CallbackQuery) -> None:
-    await callback.message.edit_text("Отлично, начинаем, но нужно выбрать сложность",reply_markup=start_keyboard()) 
-    await callback.answer()
+    await state.clear()
+    if game:
+        return await message.answer("Уже есть активная игра. Ответы — /word слово",
+                                    reply_markup=word_keyboard(game[0]))
+    welcome = command.command == "start"
+    menu = await message.answer(
+        "Привет! Добро пожаловать в Крокодила!" if welcome else "Выберите сложность",
+        reply_markup=button("Начать игру", "start_game") if welcome else start_keyboard(),
+    )
+    await state.set_data({"menu": menu.message_id, "step": "start" if welcome else "level"})
 
 
-@router.callback_query(F.data.in_(["easy", "medium", "hard"]))
-async def difficulty_selected(callback : CallbackQuery, state: FSMContext) -> None:
-    await state.update_data(difficult=callback.data)
+@dp.callback_query(F.data.regexp(r"^get_word:[1-9][0-9]{0,17}$"))
+async def get_word(callback: CallbackQuery):
+    if not isinstance(callback.message, Message):
+        return await callback.answer(STALE)
+    game_id = int(callback.data.split(":")[1])
+    result = await to_thread(claim_word, callback.message.chat.id, game_id, callback.from_user.id)
+    await callback.answer(result, show_alert=True)
 
-    await state.set_state(Form.waiting_for_categories)
-    await state.update_data(categories=[])
+
+@dp.callback_query()
+async def configure(callback: CallbackQuery, state: FSMContext):
+    message = callback.message
     data = await state.get_data()
+    if not isinstance(message, Message) or data.get("menu") != message.message_id:
+        return await callback.answer(STALE)
 
-    await callback.message.edit_text(f"Выбрана сложность: {CATEGORIES_NAME[data["difficult"]]}", reply_markup=categories_keyboards([]))
-    await callback.answer()
-
-@router.callback_query(F.data.startswith("category:"))
-async def category_selected(callback : CallbackQuery, state: FSMContext):
-    id = callback.data.split(":")[1]
-    data = await state.get_data()
-    categories = data.get("categories", [])
-
-    if id in categories:
-        categories.pop(categories.index(id))
+    action = callback.data or ""
+    step = data.get("step")
+    if step == "start" and action == "start_game":
+        await message.edit_text("Выберите сложность", reply_markup=start_keyboard())
+        await state.update_data(step="level")
+    elif step == "level" and action in LEVELS:
+        await message.edit_text(f"Сложность — {LEVELS[action]}. Выберите категории или оставьте все.",
+                                reply_markup=categories_keyboards([]))
+        await state.update_data(step="categories", difficulty=action, categories=[])
+    elif step == "categories" and action in {f"category:{key}" for key in NAMES}:
+        selected = set(data["categories"]) ^ {int(action.split(":")[1])}
+        await message.edit_reply_markup(reply_markup=categories_keyboards(selected))
+        await state.update_data(categories=sorted(selected))
+    elif step == "categories" and action == "confirm":
+        try:
+            game_id = await to_thread(create_game, message.chat.id, data["categories"], data["difficulty"])
+        except LookupError:
+            return await callback.answer("Нет слов этой сложности. Выберите другую через /newgame.")
+        await state.clear()
+        if game_id is None:
+            return await callback.answer("В чате уже есть игра. Используйте /newgame.")
+        await message.edit_text("Я загадал слово! Кто покажет? Остальные угадывают через /word слово",
+                                reply_markup=word_keyboard(game_id))
     else:
-        categories.append(id)
-    await state.update_data(categories=categories)
-
+        return await callback.answer(STALE)
     await callback.answer()
-    await callback.message.edit_reply_markup(reply_markup=categories_keyboards(categories))
 
-@router.callback_query(F.data == "confirm")
-async def confirm_categories(callback : CallbackQuery, state: FSMContext):
-    await callback.answer()
-    await state.set_state(Form.playing_game)
-    data = await state.get_data()
-    
-    dif = data["difficult"]
-    cat = data["categories"]
-    
-    get_random_word(callback.message.chat.id, cat, dif)
-    await callback.message.edit_text(f"Отлично, я загадал слово!\n\t\t\t\t\t\t\t\t\t\tКто первый?", reply_markup=word_keyboard())
 
-@router.callback_query(F.data == "get_word")
-async def get_word_telegramid(callback : CallbackQuery, state: FSMContext):
-    id_game = get_game_id(callback.message.chat.id)
-
-    if id_game is None:
-        return await callback.answer("Игра отсутствует!")
-
-    if get_status_gameid(id_game) in ["ended", "canceled"]:
-        return await callback.answer("Игра закончена!")
-
-    if get_status_gameid(id_game) == "waiting":
-        change_status_gameid(id_game, "playing")
-
-    
-    telegram_id = get_telegram_id(callback.from_user.id,id_game)
-
-    if telegram_id == callback.from_user.id:
-        await callback.answer(f"🤫{get_word_gameid(id_game)}🤫")
+@dp.error()
+async def handle_error(event: ErrorEvent):
+    error = event.exception
+    if isinstance(error, TelegramAPIError):
+        logging.warning("Ошибка Telegram (%s)", type(error).__name__)
     else:
-        await callback.answer("Иди угадывай")
+        logging.exception("Ошибка обработки события")
+    text = ("База временно недоступна. Повторите попытку." if isinstance(error, sqlite3.Error)
+            else "Не удалось выполнить действие. Проверьте игру через /newgame.")
+    try:
+        if event.update.callback_query:
+            await event.update.callback_query.answer(text, show_alert=True)
+        elif event.update.message:
+            await event.update.message.answer(text)
+    except TelegramAPIError:
+        logging.warning("Не удалось доставить уведомление об ошибке")
+    return True
 
-    # await callback.answer()
 
-async def main() -> None:
-    get_categories()
-    init_words()
-    generate_categories()
-    generate_words()
-
-    bot = Bot(token=getenv("BOT_TOKEN"))
-    await dp.start_polling(bot)
+async def main():
+    token = getenv("BOT_TOKEN", "").strip()
+    if not token:
+        raise SystemExit("Задайте переменную BOT_TOKEN")
+    async with Bot(token=token) as bot:
+        init_db()
+        await dp.start_polling(bot, close_bot_session=False)
 
 
 if __name__ == "__main__":

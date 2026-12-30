@@ -2,7 +2,7 @@ services:
   bot:
     build: .
     environment:
-      - BOT_TOKEN=${BOT_TOKEN}
+      BOT_TOKEN: ${BOT_TOKEN:?Set BOT_TOKEN}
     volumes:
       - ./database:/app/database
     restart: unless-stopped

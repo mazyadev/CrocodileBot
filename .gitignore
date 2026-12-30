@@ -34,3 +34,5 @@ Thumbs.db
 *.tmp
 *.bak
 *~
+.venv314/
+*.db-*

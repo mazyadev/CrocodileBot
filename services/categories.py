@@ -1,23 +1,14 @@
-import sqlite3
+categories = [
+    {"id": 1, "name": "Животные"},
+    {"id": 2, "name": "Профессии"},
+    {"id": 3, "name": "Еда"},
+    {"id": 4, "name": "Предметы"},
+    {"id": 5, "name": "Явления и понятия"},
+    {"id": 6, "name": "Действия и занятия"},
+    {"id": 7, "name": "Места и сооружения"},
+    {"id": 8, "name": "Техника и транспорт"},
+    {"id": 9, "name": "Искусство и культура"},
+    {"id": 10, "name": "Разное"}
+]
 
-categories_id = []
-categories_dict = {}
-
-
-def get_categories() -> list:
-    con = sqlite3.connect('database/crocodile.db')
-    con.execute("PRAGMA foreign_keys = ON")
-    cursor = con.cursor()
-
-    categories = cursor.execute(""" 
-        SELECT id, name FROM categories
-        """).fetchall()
-
-    
-    con.close()
-
-    for i in categories:
-        categories_dict[int(i[0])] = i[1]
-        categories_id.append(i[0])
-
-    return categories
+NAMES = {item["id"]: item["name"] for item in categories}
